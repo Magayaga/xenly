@@ -166,7 +166,7 @@ static const char *k_builtins[] = {
     "spawn", "await",
     /* common stdlib objects (used via dot notation) */
     "array", "sys", "math", "io", "json", "http", "net", "os",
-    "fs", "path", "crypto", "re", "time", "datetime", "random",
+    "fs", "path", "crypto", "ascii", "re", "time", "datetime", "random",
     "process", "console",
     /* common globals */
     "parseInt", "parseFloat", "undefined", "NaN", "Infinity",

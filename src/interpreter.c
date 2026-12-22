@@ -382,6 +382,10 @@ static void value_destroy_deep(Value *v) {
     if (v->type == VAL_ENUM_VARIANT) return;
     // Instances are registered and freed by the global instance list at shutdown
     if (v->type == VAL_INSTANCE) return;
+    // Arrays too: every array is in all_arrays and freed ONCE from there. Freeing
+    // per env entry double-freed any aliased array (`const b = a`, or an array
+    // read back out of an object field) at exit.
+    if (v->type == VAL_ARRAY) return;
     if (v->str) free(v->str);
     // Only free FnDef if we own it (not a shared reference)
     if (v->fn && !v->fn_shared) {
@@ -537,8 +541,8 @@ void interpreter_destroy(Interpreter *interp) {
     for (size_t i = 0; i < interp->loading_count; i++)
         free(interp->loading_files[i]);
     free(interp->loading_files);
-    // Free the array registry (the arrays themselves were freed by env_destroy_deep)
-    free(interp->all_arrays);
+    // (array wrappers are freed at the very end — see below — because the
+    //  instance/variant teardown passes still read their ->type)
     // Free all registered enum variants.
     // Two-pass approach:
     //   Pass 1: free only primitive (non-variant) field values
@@ -595,10 +599,24 @@ void interpreter_destroy(Interpreter *interp) {
             cur = next;
         }
         free(v->instance->fields);
+        v->instance->fields = NULL;
+    }
+    // Pass 2: only now free the instance structs. (Freeing each one inside the
+    // loop above let a LATER instance read ->type of an EARLIER, already-freed
+    // instance stored in one of its fields: a use-after-free at shutdown.)
+    for (size_t i = 0; i < interp->all_instances_count; i++) {
+        Value *v = interp->all_instances[i];
+        if (!v) continue;
         free(v->instance);
         free(v);
     }
     free(interp->all_instances);
+    // Free each registered array wrapper exactly once, AFTER the instance and
+    // variant passes above (they inspect field ->type), then the registry.
+    // Element values/buffers are left alone: they may be shared with other
+    // owners, matching what shutdown released before.
+    for (size_t i = 0; i < interp->all_arrays_count; i++) free(interp->all_arrays[i]);
+    free(interp->all_arrays);
     free(interp->source_dir);
     /* Free any remaining queued tasks (normally empty after drain_task_queue).
      * Args here were never bound to an env, so we free them individually.    */
@@ -2542,6 +2560,12 @@ Value *eval(Interpreter *interp, ASTNode *node, Environment *env) {
             case VAL_INSTANCE: return prop;   // shared
             case VAL_CLASS:    return prop;   // shared
             case VAL_FUNCTION: return prop;   // shared
+            // Arrays and enum variants are shared references (same as
+            // NODE_IDENTIFIER does; value_destroy never frees them). Without
+            // these cases an array stored in an object/instance field read
+            // back as null: `this.items = [1,2]` then `obj.items[0]` failed.
+            case VAL_ARRAY:        return prop;
+            case VAL_ENUM_VARIANT: return prop;
             default:           return value_null();
         }
     }

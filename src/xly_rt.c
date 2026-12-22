@@ -1156,6 +1156,23 @@ XlyVal *xly_call_module(const char *mod, const char *fn,
         }
     }
 
+    if (strcmp(mod, "ascii") == 0) {
+        /* import "ascii": isASCII(x) — same semantics as modules.c */
+        if (strcmp(fn, "isASCII") == 0 || strcmp(fn, "isAscii") == 0) {
+            XlyVal *a0 = argc >= 1 ? args[0] : NULL;
+            if (a0 && a0->type == VAL_STRING) {
+                const unsigned char *p = (const unsigned char *)(a0->str ? a0->str : "");
+                for (; *p; p++) if (*p > 127) return xly_bool(0);
+                return xly_bool(1);
+            }
+            if (a0 && a0->type == VAL_NUMBER) {
+                double n = a0->num;
+                return xly_bool(n >= 0 && n <= 127 && n == (double)(long)n);
+            }
+            return xly_bool(0);
+        }
+    }
+
     if (strcmp(mod, "string") == 0) {
         XlyVal *a0 = argc >= 1 ? args[0] : NULL;
         int a0_is_str = a0 && a0->type == VAL_STRING;
@@ -2421,6 +2438,98 @@ XlyVal *xly_obj_call(XlyVal *obj, const char *method, XlyVal **args, int argc) {
     XlyVal *result = xly_call_fnval(fn_val, args, argc);
     g_this = prev_this;
     return result;
+}
+
+/* ══════════════════════════════════════════════════════════════════════════════
+ * CLASSES  (class / new / super)
+ *
+ * codegen.c hoists every method of `class C [extends P] { fn m() {...} }` into a
+ * top-level function and emits, at the class declaration, one
+ * xly_class_define() plus one xly_class_add_method() per method. `new C(args)`
+ * becomes xly_new(), which builds a VAL_INSTANCE and copies the methods of the
+ * whole inheritance chain into it root-first (so a subclass method overrides
+ * its parent's) — after that, obj.method(...) is just the existing
+ * xly_obj_call() path and overriding/polymorphism fall out for free. `super(...)`
+ * calls the PARENT class's init with the current `this`.
+ * ══════════════════════════════════════════════════════════════════════════════ */
+typedef struct XlyClassRec {
+    char *name, *parent;
+    char **mnames; XlyVal **mfns; int n, cap;
+    struct XlyClassRec *next;
+} XlyClassRec;
+static XlyClassRec *g_classes = NULL;
+
+static XlyClassRec *xly_class_find(const char *name) {
+    for (XlyClassRec *c = g_classes; c; c = c->next)
+        if (name && strcmp(c->name, name) == 0) return c;
+    return NULL;
+}
+
+void xly_class_define(const char *name, const char *parent) {
+    XlyClassRec *c = xly_class_find(name);
+    if (!c) {
+        c = (XlyClassRec*)calloc(1, sizeof(XlyClassRec));
+        c->name = strdup(name);
+        c->next = g_classes; g_classes = c;
+    }
+    if (c->parent) { free(c->parent); c->parent = NULL; }
+    if (parent) c->parent = strdup(parent);
+}
+
+void xly_class_add_method(const char *cls, const char *mname, XlyVal *fn) {
+    XlyClassRec *c = xly_class_find(cls);
+    if (!c || !mname) return;
+    for (int i = 0; i < c->n; i++)
+        if (strcmp(c->mnames[i], mname) == 0) { c->mfns[i] = fn; return; }
+    if (c->n >= c->cap) {
+        c->cap = c->cap ? c->cap * 2 : 8;
+        c->mnames = (char**)realloc(c->mnames, sizeof(char*) * (size_t)c->cap);
+        c->mfns   = (XlyVal**)realloc(c->mfns, sizeof(XlyVal*) * (size_t)c->cap);
+    }
+    c->mnames[c->n] = strdup(mname);
+    c->mfns[c->n]   = fn;
+    c->n++;
+}
+
+/* Find method `m` starting at class `start` and walking up the parents. */
+static XlyVal *xly_class_lookup(XlyClassRec *start, const char *m) {
+    int guard = 0;
+    for (XlyClassRec *c = start; c && guard < 64; c = c->parent ? xly_class_find(c->parent) : NULL, guard++)
+        for (int i = 0; i < c->n; i++)
+            if (strcmp(c->mnames[i], m) == 0) return c->mfns[i];
+    return NULL;
+}
+
+XlyVal *xly_new(const char *cls, XlyVal **args, int argc) {
+    XlyClassRec *c = xly_class_find(cls);
+    if (!c) {
+        char buf[256];
+        snprintf(buf, sizeof(buf), "[xenly] unknown class '%s'\n", cls ? cls : "?");
+        xly_write_stderr(buf);   /* not fprintf(stderr): the freestanding shim has no stderr */
+        return xly_null();
+    }
+    XlyVal *obj = xly_obj_new();
+    /* collect the chain leaf -> root, then apply root -> leaf so children win */
+    XlyClassRec *chain[64]; int depth = 0;
+    for (XlyClassRec *k = c; k && depth < 64; k = k->parent ? xly_class_find(k->parent) : NULL)
+        chain[depth++] = k;
+    for (int d = depth - 1; d >= 0; d--)
+        for (int i = 0; i < chain[d]->n; i++)
+            xly_obj_set(obj, chain[d]->mnames[i], chain[d]->mfns[i]);
+    XlyVal *init = xly_obj_get(obj, "init");
+    if (init && init->type == VAL_FUNCTION)
+        xly_obj_call(obj, "init", args, argc);
+    return obj;
+}
+
+/* super(args) inside class `cls`'s method: run the PARENT's init on the
+ * current `this` (g_this is the receiver set by xly_obj_call). */
+XlyVal *xly_super_call(const char *cls, XlyVal **args, int argc) {
+    XlyClassRec *c = xly_class_find(cls);
+    XlyClassRec *p = (c && c->parent) ? xly_class_find(c->parent) : NULL;
+    XlyVal *init = p ? xly_class_lookup(p, "init") : NULL;
+    if (!init || init->type != VAL_FUNCTION) return xly_null();
+    return xly_call_fnval(init, args, argc);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════════

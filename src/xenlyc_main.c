@@ -54,6 +54,7 @@
 #include "ast.h"
 #include "platform.h"
 #include "xenly_linker.h"
+#include "xenlycc_link.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -275,6 +276,8 @@ static void print_usage(const char *prog) {
            COL("1;36"), "xenlyc", RESET, COL("1;33"), RESET);
     printf("\n");
     printf("  %sUsage:%s   %s [options] <file.xe>\n", COL("1;33"), RESET, prog);
+    printf("           %s cc [options] <file.xe>   %sself-hosted: as + xlnk, no gcc/clang%s\n",
+           prog, COL("2"), RESET);
     printf("\n");
     printf("  %sOptions:%s\n", COL("1;33"), RESET);
     printf("    %s-o <file>%s            Output binary name  %s(default: a.out)%s\n",
@@ -346,6 +349,18 @@ int main(int argc, char **argv) {
     int         do_static = 0;
     int         do_time   = 0;
     int         opt_level = 2;     /* default: -O2 / sys-optimized */
+
+    /* "xenlyc cc ..." — self-hosting mode: link with the built-in xlnk
+     * linker instead of shelling out to gcc/cc/clang. The only external
+     * process left in this mode is the system assembler `as` (.s -> .o).
+     * Everything else about the CLI (flags, codegen, etc.) is identical
+     * to plain `xenlyc`; only the final link step differs. */
+    int use_xlnk = 0;
+    if (argc > 1 && strcmp(argv[1], "cc") == 0) {
+        use_xlnk = 1;
+        for (int i = 1; i < argc - 1; i++) argv[i] = argv[i + 1];
+        argc--;
+    }
 
     /* semantic analysis flags */
     int         sema_enabled = 1;  /* 1 = run sema (default on)              */
@@ -441,6 +456,25 @@ int main(int argc, char **argv) {
     }
 
     if (!input) { print_usage(argv[0]); return 0; }
+
+    /* "xenlyc cc" capability check: the self-hosted path (xasm + xlnk) covers
+     * Linux x86-64 static ELF. Elsewhere, say so and use the system
+     * toolchain like plain `xenlyc`; on Linux x86-64 `cc` implies --static. */
+    if (use_xlnk) {
+        const char *why = NULL;
+        if (!xenlycc_self_hosted_supported(&why)) {
+            fprintf(stderr,
+                "%s[xenlyc cc]%s note: self-hosted assemble+link is unavailable here: %s.\n"
+                "%s[xenlyc cc]%s       falling back to the system toolchain (same as plain `xenlyc`).\n",
+                COL("1;33"), RESET, why ? why : "unsupported platform", COL("1;33"), RESET);
+            use_xlnk = 0;
+        } else if (!do_static) {
+            if (verbose)
+                fprintf(stderr, "%s[xenlyc cc]%s note: xlnk only emits static executables; "
+                        "implying --static\n", COL("2"), RESET);
+            do_static = 1;
+        }
+    }
 
     /* Informational: target triple (cross-compile not yet supported) */
     if (strcmp(target, "native") != 0 && verbose) {
@@ -612,10 +646,18 @@ int main(int argc, char **argv) {
         candidates[4] = dir_usr;
         candidates[5] = NULL;
 
+        /* "xenlyc cc" links against libxly_rtc_sh.a, not libxly_rtc.a:
+         * that build is compiled with -fno-stack-protector (see makefile),
+         * because the self-hosted xlnk link path has no TLS segment set up
+         * at runtime — a stack-protector canary read (%fs:0x28) in the
+         * normal libxly_rtc.a would segfault immediately on entry. The
+         * gcc-based path below is unaffected and keeps its canaries. */
+        const char *rt_libname = use_xlnk ? "libxly_rtc_sh.a" : "libxly_rtc.a";
+
         rt_path[0] = '\0';
         for (int k = 0; candidates[k]; k++) {
             char probe[1024];
-            snprintf(probe, sizeof(probe), "%s/libxly_rtc.a", candidates[k]);
+            snprintf(probe, sizeof(probe), "%s/%s", candidates[k], rt_libname);
             if (access(probe, R_OK) == 0) {
                 strncpy(rt_path, probe, sizeof(rt_path) - 1);
                 rt_path[sizeof(rt_path)-1] = '\0';
@@ -624,21 +666,33 @@ int main(int argc, char **argv) {
         }
         if (rt_path[0] == '\0') {
             fprintf(stderr,
-                "%s[xenlyc]%s error: cannot find libxly_rtc.a\n"
+                "%s[xenlyc]%s error: cannot find %s\n"
                 "%s[xenlyc]%s  searched: %s, %s, %s, %s, %s\n"
-                "%s[xenlyc]%s  fix: copy libxly_rtc.a next to the xenlyc binary,\n"
-                "%s[xenlyc]%s       or run: make libxly_rtc.a NO_NATIVE=1\n",
-                COL("1;31"), RESET,
+                "%s[xenlyc]%s  fix: copy %s next to the xenlyc binary,\n"
+                "%s[xenlyc]%s       or run: make %s NO_NATIVE=1\n",
+                COL("1;31"), RESET, rt_libname,
                 COL("1;33"), RESET,
                 candidates[0], candidates[1], candidates[2],
                 candidates[3], candidates[4],
-                COL("1;33"), RESET,
-                COL("1;33"), RESET);
+                COL("1;33"), RESET, rt_libname,
+                COL("1;33"), RESET, rt_libname);
             free(asm_path);
             return 1;
         }
         if (verbose)
             fprintf(stderr, "%s[xenlyc]%s runtime: %s\n", COL("2"), RESET, rt_path);
+    }
+
+    /* ── "xenlyc cc": self-hosted assemble+link via `as` + xlnk ────────── */
+    if (use_xlnk) {
+        int rc = xenlycc_self_hosted_link(asm_path, rt_path, output, do_static,
+                                           verbose, g_color);
+        if (!keep_asm) unlink(asm_path);
+        else if (verbose)
+            fprintf(stderr, "%s[xenlyc cc]%s kept assembly: %s\n",
+                    COL("2"), RESET, asm_path);
+        free(asm_path);
+        return rc;
     }
 
     /* 2. Find a working C compiler (gcc → cc → clang) ------------------- */

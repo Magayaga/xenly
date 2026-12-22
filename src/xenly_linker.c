@@ -216,6 +216,7 @@ typedef struct {
 #define R_X86_64_32S      11
 #define R_X86_64_GOTPCRELX    41
 #define R_X86_64_REX_GOTPCRELX 42
+#define R_X86_64_TPOFF32      23
 
 /* AArch64 reloc types */
 #define R_AARCH64_NONE            0
@@ -270,12 +271,32 @@ typedef struct {
     int      from_huge; /* 1 = backed by huge pages (Linux MAP_HUGETLB) */
 } Arena;
 
+/* Arenas hand out pointers (chunk data, section names, symbol names,
+ * relocation tables, ...) that stay alive and in use for the entire link —
+ * right up to write_elf64()/write_macho64() at the very end. Growing the
+ * arena must therefore NEVER move already-allocated memory: both the old
+ * malloc-realloc growth path and the "huge pages full -> malloc a bigger
+ * block and copy" path here used to do exactly that, silently turning
+ * every pointer handed out before the move into a dangling pointer. It
+ * went unnoticed because small single-object links rarely grew the arena
+ * at all; linking several real static archives together (as the
+ * self-hosted `xenlyc cc` path now does) reliably exceeds the old 2–32MB
+ * starting sizes and reliably corrupts memory this way.
+ *
+ * Fix: reserve a large virtual address range up front via mmap. Physical
+ * pages are only committed as they're touched, so this costs no real
+ * memory for small programs, and the reservation is generous enough
+ * (256MB/32MB) that real growth — which would otherwise require a
+ * pointer-invalidating move — should never happen. If it somehow does,
+ * arena_alloc fails closed (returns NULL, which every caller already
+ * checks) rather than moving memory out from under live pointers. */
 static void arena_init(Arena *a, size_t cap) {
     a->from_huge = 0;
+    size_t reserve = cap;
+    if (reserve < (64u * 1024 * 1024)) reserve = 64u * 1024 * 1024;
 #if defined(__linux__) && defined(MAP_HUGETLB)
-    /* Try huge pages (2 MB) for large arenas — reduces TLB pressure */
     if (cap >= 2 * 1024 * 1024) {
-        size_t hcap = (cap + (2*1024*1024 - 1)) & ~(size_t)(2*1024*1024 - 1);
+        size_t hcap = (reserve + (2*1024*1024 - 1)) & ~(size_t)(2*1024*1024 - 1);
         void *p = mmap(NULL, hcap, PROT_READ|PROT_WRITE,
                        MAP_PRIVATE|MAP_ANONYMOUS|MAP_HUGETLB, -1, 0);
         if (p != MAP_FAILED) {
@@ -287,30 +308,22 @@ static void arena_init(Arena *a, size_t cap) {
         }
     }
 #endif
-    a->base = (uint8_t *)malloc(cap);
+    void *p = mmap(NULL, reserve, PROT_READ|PROT_WRITE,
+                    MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    a->base = (p != MAP_FAILED) ? (uint8_t *)p : NULL;
     a->used = 0;
-    a->cap  = cap;
+    a->cap  = (p != MAP_FAILED) ? reserve : 0;
 }
 
 static void *arena_alloc(Arena *a, size_t sz, size_t align) {
+    if (XLNK_UNLIKELY(!a->base)) return NULL;
     size_t off = (a->used + align - 1) & ~(align - 1);
     if (XLNK_UNLIKELY(off + sz > a->cap)) {
-        size_t new_cap = a->cap * 2;
-        while (new_cap < off + sz) new_cap *= 2;
-        if (a->from_huge) {
-            /* Can't realloc huge pages; fall back to malloc for overflow */
-            uint8_t *nb = (uint8_t *)malloc(new_cap);
-            if (!nb) return NULL;
-            memcpy(nb, a->base, a->used);
-            munmap(a->base, a->cap);
-            a->base = nb;
-            a->from_huge = 0;
-        } else {
-            uint8_t *nb = (uint8_t *)realloc(a->base, new_cap);
-            if (!nb) return NULL;
-            a->base = nb;
-        }
-        a->cap = new_cap;
+        /* Deliberately does not grow by moving memory — see arena_init()
+         * above. The generous up-front reservation means this should be
+         * unreachable in practice; failing closed here is still far safer
+         * than the dangling-pointer corruption the old realloc path had. */
+        return NULL;
     }
     a->used = off + sz;
     return a->base + off;
@@ -318,8 +331,7 @@ static void *arena_alloc(Arena *a, size_t sz, size_t align) {
 
 static void arena_free(Arena *a) {
     if (!a->base) return;
-    if (a->from_huge) munmap(a->base, a->cap);
-    else free(a->base);
+    munmap(a->base, a->cap); /* both the huge-page and regular paths now mmap */
     a->base = NULL; a->used = a->cap = 0;
 }
 
@@ -445,6 +457,18 @@ static XlnkSymbol *sym_intern(SymTable *t, const char *name, Arena *str_a) {
 /* ═══════════════════════════════════════════════════════════════════════════
  * A CHUNK OF DATA (one input section → one output region)
  * ═══════════════════════════════════════════════════════════════════════════ */
+/* Resolved relocation target — one per Elf64_Rela entry, computed while the
+ * defining object's symtab/strtab are still mapped (process_elf64), so
+ * relocation application never needs to touch the original mmap'd file. */
+typedef struct {
+    const char *ext_name;   /* non-NULL => external symbol, resolve via sym_find() at apply time */
+    uint64_t    value;      /* local/section/abs symbol: pre-layout ci|(off<<32) tag,
+                              * or already-absolute value if is_absolute.
+                              * After layout_elf64 runs, non-absolute entries are
+                              * rewritten in place to the real virtual address. */
+    int         is_absolute;
+} RelocSym;
+
 typedef struct {
     const uint8_t *data;     /* points into arena OR directly into mmap'd input */
     size_t         size;
@@ -452,14 +476,22 @@ typedef struct {
     uint64_t       vaddr;
     uint64_t       file_off;
     uint32_t       flags;
-    const char    *name;
+    const char    *name;     /* arena-copied — safe to use after input is munmap'd */
     Elf64_Rela    *relas;    /* points into arena */
+    RelocSym      *reloc_syms; /* parallel to relas, length n_relas */
     size_t         n_relas;
     SymTable      *symtab;
     int            obj_sym_base;
     int            is_bss;
     int            is_exec;
     int            is_write;
+    int            orig_index;  /* creation order — used as a stable-sort tiebreak */
+    int            arr_family;  /* 0 = ordinary, 1 = .preinit_array, 2 = .init_array, 3 = .fini_array —
+                                  * these need to end up contiguous per-family so xlnk can synthesize
+                                  * __{preinit,init,fini}_array_{start,end}, the way a real linker's
+                                  * default script does. Without this, static glibc startup/exit code
+                                  * (__libc_csu_init/fini, __run_exit_handlers, etc.) references symbols
+                                  * nothing defines, and linking any real static binary fails. */
 } Chunk;
 
 /* PendingReloc for PLT/GOT */
@@ -501,6 +533,18 @@ typedef struct {
     int      machine;  /* EM_X86_64 or EM_AARCH64 */
     int      is_macho;
     int      rc;
+
+    /* Every object/archive mmap kept open for the whole link. Read-only
+     * ("zero-copy") chunks point directly into these mappings rather than
+     * copying their data — see new_chunk()'s Pass 1 in process_elf64() —
+     * so unmapping an input right after processing it (as this code used
+     * to do) left every such chunk a dangling pointer that only failed
+     * once something else reused the address range, which is exactly what
+     * made this intermittent and hard to reproduce in a small test. All
+     * mappings are now closed together in xlnk_link()'s cleanup, after the
+     * final write that actually dereferences them. */
+    MappedFile open_maps[XLNK_MAX_OBJECTS + XLNK_MAX_LIBS];
+    int        n_open_maps;
 } XlnkState;
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -668,7 +712,24 @@ static int process_elf64(XlnkState *st, const uint8_t *data, size_t size,
         c->is_exec     = (sh->sh_flags & SHF_EXECINSTR) ? 1 : 0;
         c->is_write    = (sh->sh_flags & SHF_WRITE)     ? 1 : 0;
         c->is_bss      = (sh->sh_type  == SHT_NOBITS)   ? 1 : 0;
-        c->name        = shstr + sh->sh_name;
+        c->orig_index  = st->n_chunks - 1;
+        {
+            const char *rawname = shstr + sh->sh_name;
+            if      (!strncmp(rawname, ".preinit_array", 14)) c->arr_family = 1;
+            else if (!strncmp(rawname, ".init_array",    11)) c->arr_family = 2;
+            else if (!strncmp(rawname, ".fini_array",    11)) c->arr_family = 3;
+        }
+        {   /* Copy the section name into the arena: shstr points into this
+             * object's mmap, which is unmapped before relocations/diagnostics
+             * that reference c->name run. A dangling c->name here previously
+             * caused a crash the first time an unhandled relocation type was
+             * logged (e.g. R_X86_64_TPOFF32 pulled in from libc TLS access). */
+            const char *raw = shstr + sh->sh_name;
+            size_t nlen = strlen(raw) + 1;
+            char *ncopy = (char *)arena_alloc(&st->str_arena, nlen, 1);
+            if (ncopy) { memcpy(ncopy, raw, nlen); c->name = ncopy; }
+            else c->name = "?";
+        }
         c->symtab      = &st->syms;
         c->obj_sym_base = obj_sym_base;
         sec_to_chunk[i] = st->n_chunks - 1;
@@ -707,6 +768,40 @@ static int process_elf64(XlnkState *st, const uint8_t *data, size_t size,
         if (!c->relas) return XLNK_ERR_NOMEM;
         memcpy(c->relas, data + sh->sh_offset, sh->sh_size);
         c->n_relas = n;
+
+        /* Resolve each relocation's target symbol now, while this object's
+         * own symtab/strtab (still pointing into the live mmap) are valid.
+         * This is the fix for the core bug: relocation application used to
+         * use only r_addend and never looked up the referenced symbol's
+         * value at all, so every call/reference to another function or
+         * object (xly_print, malloc, …) resolved to garbage near address 0. */
+        c->reloc_syms = (RelocSym *)arena_alloc(&st->mem_arena, n * sizeof(RelocSym), 8);
+        if (!c->reloc_syms) return XLNK_ERR_NOMEM;
+        memset(c->reloc_syms, 0, n * sizeof(RelocSym));
+        if (symtab && strtab) {
+            for (size_t ri = 0; ri < n; ri++) {
+                uint32_t sidx = (uint32_t)ELF64_R_SYM(c->relas[ri].r_info);
+                RelocSym *rs = &c->reloc_syms[ri];
+                if (sidx == 0 || sidx >= nsyms) continue; /* no symbol (e.g. R_X86_64_RELATIVE) */
+                const Elf64_Sym *sym = &symtab[sidx];
+                if (sym->st_shndx == SHN_UNDEF) {
+                    const char *sname = strtab + sym->st_name;
+                    XlnkSymbol *gs = sym_intern(&st->syms, sname, &st->str_arena);
+                    rs->ext_name = gs ? gs->name : NULL;
+                } else if (sym->st_shndx == SHN_ABS) {
+                    rs->value = sym->st_value;
+                    rs->is_absolute = 1;
+                } else if (sym->st_shndx > 0 && sym->st_shndx < 4096) {
+                    int tci = sec_to_chunk[sym->st_shndx];
+                    if (tci >= 0) {
+                        rs->value = (uint64_t)tci | ((uint64_t)sym->st_value << 32);
+                    } else {
+                        /* section not allocated (e.g. debug info) — leave zero */
+                        rs->is_absolute = 1;
+                    }
+                }
+            }
+        }
     }
 
     /* Pass 3: intern global symbols */
@@ -780,7 +875,15 @@ static int xlnk_chunk_cmp(const void *a, const void *b) {
     const Chunk *ca = (const Chunk *)a, *cb = (const Chunk *)b;
     int ka = (ca->is_write ? 2 : 0) + (ca->is_bss ? 1 : 0);
     int kb = (cb->is_write ? 2 : 0) + (cb->is_bss ? 1 : 0);
-    return ka - kb;
+    if (ka != kb) return ka - kb;
+    /* Within the same write/bss class, cluster .preinit_array/.init_array/
+     * .fini_array chunks from different objects contiguously (in creation
+     * order, which is object/archive-member order — the order their entries
+     * must run in) so a single start/end symbol pair can legitimately
+     * bound each array. Ordinary sections keep qsort's relative order via
+     * the orig_index tiebreak (qsort is not guaranteed stable). */
+    if (ca->arr_family != cb->arr_family) return ca->arr_family - cb->arr_family;
+    return ca->orig_index - cb->orig_index;
 }
 
 static int layout_elf64(XlnkState *st) {
@@ -790,8 +893,43 @@ static int layout_elf64(XlnkState *st) {
 
     qsort(st->chunks, (size_t)st->n_chunks, sizeof(Chunk), xlnk_chunk_cmp);
 
+    /* Symbol values and per-relocation target tags were recorded (in
+     * process_elf64, before this sort ever ran) as the chunk's CREATION-TIME
+     * index into st->chunks (orig_index) packed with an in-chunk offset —
+     * see the "ci|(off<<32)" comment on RelocSym::value above. qsort() just
+     * permuted st->chunks into layout order, so that creation-time index no
+     * longer names the same chunk: st->chunks[ci] after the sort is whatever
+     * chunk landed in slot ci, not the chunk that was originally appended
+     * ci-th. Using it unresolved sends symbols to the wrong chunk entirely
+     * (observed: a function symbol resolving into the middle of a
+     * .eh_frame chunk instead of its own .text chunk, because .eh_frame
+     * happened to sort into that slot). Build the inverse permutation
+     * (orig_index -> post-sort array position) once here and use it for
+     * every ci/tci lookup below instead of indexing st->chunks directly. */
+    int *orig_to_sorted = (int *)malloc(sizeof(int) * (size_t)(st->n_chunks > 0 ? st->n_chunks : 1));
+    if (orig_to_sorted) {
+        for (int i = 0; i < st->n_chunks; i++)
+            orig_to_sorted[st->chunks[i].orig_index] = i;
+    }
+
     size_t ehdr_sz = sizeof(Elf64_Ehdr);
-    int    nphdr   = cfg->is_static ? 2 : 5;
+    /* Must match write_elf64()'s nphdr formula exactly — both compute the
+     * count of program headers that will actually be written, and this
+     * one is used to reserve that space before the first chunk's file
+     * offset is chosen. The two used to disagree (this one ignored
+     * whether a writable/data segment exists at all), which reserved too
+     * little room for the real program header table: the first chunk's
+     * data then got written starting inside where the last program
+     * header belonged, silently corrupting it with raw section bytes.
+     * That is exactly the "garbage 3rd program header" readelf showed on
+     * the first real static binary this linker ever produced with both a
+     * text and a data segment. */
+    int has_data = 0;
+    for (int i = 0; i < st->n_chunks; i++)
+        if (st->chunks[i].is_write) { has_data = 1; break; }
+    int    nphdr   = 2; /* LOAD(text) + GNU_STACK minimum */
+    if (!cfg->is_static) nphdr += 3; /* +PHDR, +INTERP, +LOAD(data) */
+    if (has_data) nphdr++;
     size_t phdr_sz = (size_t)nphdr * sizeof(Elf64_Phdr);
 
     uint64_t cur_off = ehdr_sz + phdr_sz;
@@ -821,14 +959,82 @@ static int layout_elf64(XlnkState *st) {
         cur_va += c->size;
     }
 
-    /* Fix up symbol values: chunk-index tag → absolute VA */
+    /* Fix up symbol values: chunk-index tag → absolute VA (via the
+     * creation-order -> post-sort permutation built above). */
     for (uint32_t i = 0; i < st->syms.cap; i++) {
         XlnkSymbol *s = &st->syms.slots[i];
         if (!s->hash || !s->defined) continue;
         uint64_t ci  = s->value & 0xFFFFFFFFULL;
         uint64_t off = s->value >> 32;
-        if (ci < (uint64_t)st->n_chunks)
-            s->value = st->chunks[ci].vaddr + off;
+        if (orig_to_sorted && ci < (uint64_t)st->n_chunks)
+            s->value = st->chunks[orig_to_sorted[ci]].vaddr + off;
+    }
+
+    /* Fix up per-relocation resolved local/section symbols the same way:
+     * chunk-index tag → absolute VA. External symbols are resolved later,
+     * at apply time, via sym_find() (their XlnkSymbol::value was already
+     * fixed up above). */
+    for (int ci = 0; ci < st->n_chunks; ci++) {
+        Chunk *c = &st->chunks[ci];
+        for (size_t ri = 0; ri < c->n_relas; ri++) {
+            RelocSym *rs = &c->reloc_syms[ri];
+            if (rs->ext_name || rs->is_absolute) continue;
+            uint64_t tci = rs->value & 0xFFFFFFFFULL;
+            uint64_t off = rs->value >> 32;
+            if (orig_to_sorted && tci < (uint64_t)st->n_chunks)
+                rs->value = st->chunks[orig_to_sorted[tci]].vaddr + off;
+        }
+    }
+    free(orig_to_sorted);
+
+    /* Synthesize the boundary symbols a real linker's default script would
+     * define: __{preinit,init,fini}_array_{start,end} bound the merged
+     * array sections (empty / absent families collapse to start==end, an
+     * empty range, which is what glibc's own startup/exit code expects
+     * when there's nothing to run), plus __bss_start/_end/_edata, which
+     * some glibc internals also reference directly. Chunks were ordered
+     * by xlnk_chunk_cmp() above so each array family is contiguous. */
+    {
+        struct { const char *start_name, *end_name; int family; } arrs[3] = {
+            { "__preinit_array_start", "__preinit_array_end", 1 },
+            { "__init_array_start",    "__init_array_end",    2 },
+            { "__fini_array_start",    "__fini_array_end",    3 },
+        };
+        for (int a = 0; a < 3; a++) {
+            uint64_t start_va = 0, end_va = 0; int found = 0;
+            for (int ci = 0; ci < st->n_chunks; ci++) {
+                Chunk *c = &st->chunks[ci];
+                if (c->arr_family != arrs[a].family) continue;
+                if (!found) { start_va = c->vaddr; found = 1; }
+                end_va = c->vaddr + c->size;
+            }
+            XlnkSymbol *ss = sym_intern(&st->syms, arrs[a].start_name, &st->str_arena);
+            XlnkSymbol *es = sym_intern(&st->syms, arrs[a].end_name,   &st->str_arena);
+            if (ss) { ss->value = start_va; ss->defined = 1; }
+            if (es) { es->value = end_va;   es->defined = 1; }
+        }
+
+        uint64_t bss_start = 0, bss_end = 0, highest_end = 0; int have_bss = 0;
+        for (int ci = 0; ci < st->n_chunks; ci++) {
+            Chunk *c = &st->chunks[ci];
+            uint64_t cend = c->vaddr + c->size;
+            if (cend > highest_end) highest_end = cend;
+            if (c->is_bss) {
+                if (!have_bss) { bss_start = c->vaddr; have_bss = 1; }
+                bss_end = cend;
+            }
+        }
+        if (!have_bss) bss_start = bss_end = highest_end;
+        const char *bss_syms[]  = { "__bss_start", "__bss_start__", NULL };
+        for (int i = 0; bss_syms[i]; i++) {
+            XlnkSymbol *s = sym_intern(&st->syms, bss_syms[i], &st->str_arena);
+            if (s) { s->value = bss_start; s->defined = 1; }
+        }
+        const char *end_syms[] = { "_end", "end", "_edata", "edata", NULL };
+        for (int i = 0; end_syms[i]; i++) {
+            XlnkSymbol *s = sym_intern(&st->syms, end_syms[i], &st->str_arena);
+            if (s) { s->value = (i < 2) ? highest_end : bss_end; s->defined = 1; }
+        }
     }
 
     /* Find entry point
@@ -871,6 +1077,7 @@ static int layout_elf64(XlnkState *st) {
  * RELOCATION APPLICATION  — x86-64
  * ═══════════════════════════════════════════════════════════════════════════ */
 static int apply_relocations_x86_64(XlnkState *st) {
+    int n_tpoff = 0; const char *tpoff_chunk = NULL;
     for (int ci = 0; ci < st->n_chunks; ci++) {
         Chunk *c = &st->chunks[ci];
         if (c->n_relas == 0) continue;
@@ -886,16 +1093,36 @@ static int apply_relocations_x86_64(XlnkState *st) {
             uint8_t  *p = (uint8_t *)c->data + offset;
             uint64_t  P = c->vaddr + offset;
 
+            /* Resolve S = the relocation's target symbol value. Previously
+             * every case below used `addend` alone as if it were the whole
+             * resolved address, which is correct only for R_X86_64_RELATIVE;
+             * for everything else (calls/refs to another function or
+             * object) it produced a near-zero garbage address. */
+            uint64_t S = 0; int have_sym = 0;
+            RelocSym *rs = &c->reloc_syms[ri];
+            if (rs->ext_name) {
+                XlnkSymbol *es = sym_find(&st->syms, rs->ext_name);
+                if (!es || !es->defined) {
+                    xlnk_diag(st, XLNK_DIAG_ERROR,
+                              "undefined symbol '%s' referenced in %s",
+                              rs->ext_name, c->name);
+                    return XLNK_ERR_UNDEF;
+                }
+                S = es->value; have_sym = 1;
+            } else if (rs->is_absolute || type != R_X86_64_RELATIVE) {
+                S = rs->value; have_sym = 1;
+            }
+
             switch (type) {
             case R_X86_64_NONE: break;
             case R_X86_64_64:
-                *(int64_t *)p = addend; break;
+                *(int64_t *)p = (int64_t)(S + (uint64_t)addend); break;
             case R_X86_64_PC32:
             case R_X86_64_PLT32:
             case R_X86_64_GOTPCREL:
             case R_X86_64_GOTPCRELX:
             case R_X86_64_REX_GOTPCRELX: {
-                int64_t val = addend - (int64_t)P;
+                int64_t val = (int64_t)(S + (uint64_t)addend) - (int64_t)P;
                 if (XLNK_UNLIKELY(val < INT32_MIN || val > INT32_MAX)) {
                     xlnk_diag(st, XLNK_DIAG_ERROR,
                               "PC32 overflow in %s+0x%llx", c->name,
@@ -905,18 +1132,36 @@ static int apply_relocations_x86_64(XlnkState *st) {
                 *(int32_t *)p = (int32_t)val; break;
             }
             case R_X86_64_32:
-                *(uint32_t *)p = (uint32_t)addend; break;
+                *(uint32_t *)p = (uint32_t)(S + (uint64_t)addend); break;
             case R_X86_64_32S:
-                *(int32_t  *)p = (int32_t)addend;  break;
+                *(int32_t  *)p = (int32_t)(S + (uint64_t)addend);  break;
             case R_X86_64_RELATIVE:
-                *(int64_t  *)p = (int64_t)(st->chunks[0].vaddr + addend); break;
+                *(int64_t  *)p = (int64_t)(st->chunks[0].vaddr + (uint64_t)addend); break;
+            case R_X86_64_TPOFF32:
+                /* Thread-local storage offset. xlnk does not yet lay out a
+                 * PT_TLS segment, so we can't compute a correct tpoff.
+                 * Write 0 rather than crashing or corrupting unrelated
+                 * memory; code paths that actually read this TLS variable
+                 * at runtime will not behave correctly. */
+                n_tpoff++; if (!tpoff_chunk) tpoff_chunk = c->name;
+                *(int32_t *)p = 0;
+                break;
             default:
                 xlnk_diag(st, XLNK_DIAG_WARN,
                           "unhandled x86-64 reloc %u in %s", type, c->name);
                 break;
             }
+            (void)have_sym;
         }
     }
+    if (n_tpoff)
+        xlnk_diag(st, XLNK_DIAG_WARN,
+                  "%d TLS (TPOFF32) relocation(s) in %s not supported — wrote 0. "
+                  "Harmless unless that code runs (in libxly_rtc.a these are the "
+                  "thread-local generator-state variables, unreachable from "
+                  "compiled programs today); a program that did use them would "
+                  "fault, since xlnk lays out no PT_TLS segment and never sets %%fs.",
+                  n_tpoff, tpoff_chunk ? tpoff_chunk : "?");
     return XLNK_OK;
 }
 
@@ -940,12 +1185,31 @@ static int apply_relocations_aarch64(XlnkState *st) {
             uint64_t  P    = c->vaddr + offset;
             uint32_t  insn = *(uint32_t *)p;
 
+            /* Resolve S, the actual target symbol's value — see the matching
+             * fix in apply_relocations_x86_64() for why this is necessary
+             * (addend alone is not the resolved address). */
+            uint64_t S = 0;
+            RelocSym *rs = &c->reloc_syms[ri];
+            if (rs->ext_name) {
+                XlnkSymbol *es = sym_find(&st->syms, rs->ext_name);
+                if (!es || !es->defined) {
+                    xlnk_diag(st, XLNK_DIAG_ERROR,
+                              "undefined symbol '%s' referenced in %s",
+                              rs->ext_name, c->name);
+                    return XLNK_ERR_UNDEF;
+                }
+                S = es->value;
+            } else {
+                S = rs->value;
+            }
+            int64_t sval = (int64_t)(S + (uint64_t)addend);
+
             switch (type) {
             case R_AARCH64_NONE: break;
-            case R_AARCH64_ABS64:  *(int64_t *)p = addend;                break;
-            case R_AARCH64_PREL32: *(int32_t *)p = (int32_t)(addend-(int64_t)P); break;
+            case R_AARCH64_ABS64:  *(int64_t *)p = sval;                break;
+            case R_AARCH64_PREL32: *(int32_t *)p = (int32_t)(sval-(int64_t)P); break;
             case R_AARCH64_ADR_PREL_PG_HI21: {
-                int64_t pg = ((int64_t)addend >> 12) - ((int64_t)P >> 12);
+                int64_t pg = (sval >> 12) - ((int64_t)P >> 12);
                 uint32_t lo = (uint32_t)(pg & 3) << 29;
                 uint32_t hi = (uint32_t)((pg >> 2) & 0x7FFFF) << 5;
                 *(uint32_t *)p = (insn & ~(0x1FFFFF<<5 | 3<<29)) | hi | lo;
@@ -956,12 +1220,12 @@ static int apply_relocations_aarch64(XlnkState *st) {
             case R_AARCH64_LDST16_ABS_LO12_NC:
             case R_AARCH64_LDST32_ABS_LO12_NC:
             case R_AARCH64_LDST64_ABS_LO12_NC:
-                *(uint32_t *)p = (insn & ~(0xFFF<<10)) | ((uint32_t)(addend & 0xFFF)<<10);
+                *(uint32_t *)p = (insn & ~(0xFFF<<10)) | ((uint32_t)(sval & 0xFFF)<<10);
                 break;
             case R_AARCH64_CALL26:
             case R_AARCH64_JUMP26:
                 *(uint32_t *)p = (insn & 0xFC000000) |
-                                 ((uint32_t)((addend-(int64_t)P)>>2) & 0x3FFFFFF);
+                                 ((uint32_t)((sval-(int64_t)P)>>2) & 0x3FFFFFF);
                 break;
             default:
                 xlnk_diag(st, XLNK_DIAG_WARN,
@@ -1030,6 +1294,10 @@ static int write_elf64(XlnkState *st) {
     /* Segment ranges */
     uint64_t text_start=0, text_end=0, data_start=0, data_end=0;
     uint64_t data_off=0;
+    uint64_t data_filesz_end=0; /* end of the last NON-bss writable chunk —
+         * p_filesz must stop here, not at data_end (which also covers bss).
+         * xlnk_chunk_cmp sorts writable chunks before bss ones, so this is
+         * simply the vaddr+size of the last (is_write && !is_bss) chunk. */
     int first_text=1, first_data=1;
     for (int i = 0; i < st->n_chunks; i++) {
         Chunk *c = &st->chunks[i];
@@ -1039,8 +1307,10 @@ static int write_elf64(XlnkState *st) {
         } else {
             if (first_data) { data_start=c->vaddr; data_off=c->file_off; first_data=0; }
             data_end = c->vaddr + c->size;
+            if (!c->is_bss) data_filesz_end = c->vaddr + c->size;
         }
     }
+    if (data_filesz_end < data_start) data_filesz_end = data_start; /* all-bss data segment: nothing on disk */
 
     int nphdr = 2; /* LOAD(text) + GNU_STACK minimum */
     if (!cfg->is_static) nphdr += 3; /* +PHDR, +INTERP, +LOAD(data) */
@@ -1080,15 +1350,29 @@ static int write_elf64(XlnkState *st) {
             phdrs[ph].p_filesz=phdrs[ph].p_memsz=interp_len; phdrs[ph].p_align=1; ph++;
         }
     }
-    /* PT_LOAD text */
-    phdrs[ph].p_type=PT_LOAD; phdrs[ph].p_flags=PF_R|PF_X;
-    phdrs[ph].p_vaddr=phdrs[ph].p_paddr=text_start;
-    phdrs[ph].p_filesz=phdrs[ph].p_memsz=text_end-text_start; phdrs[ph].p_align=0x1000; ph++;
+    /* PT_LOAD text
+     * Must cover file offset 0 (the Ehdr+Phdrs live there and layout_elf64()
+     * placed the first real chunk right after them, not on a fresh page),
+     * so p_vaddr must be the page-aligned load base, NOT text_start (the
+     * first chunk's vaddr, e.g. base+0xe8). p_offset=0 with p_vaddr=
+     * text_start would violate the required p_vaddr ≡ p_offset (mod
+     * p_align) congruence (0xe8 % 0x1000 != 0), which the kernel ELF
+     * loader rejects outright — this was the "program header with invalid
+     * alignment" / instant SIGSEGV-with-no-registers bug. */
+    {
+        uint64_t text_base = cfg->is_static ? (cfg->base_address ? cfg->base_address : 0x400000ULL) : 0;
+        phdrs[ph].p_type=PT_LOAD; phdrs[ph].p_flags=PF_R|PF_X;
+        phdrs[ph].p_offset=0;
+        phdrs[ph].p_vaddr=phdrs[ph].p_paddr=text_base;
+        phdrs[ph].p_filesz=phdrs[ph].p_memsz=text_end-text_base; phdrs[ph].p_align=0x1000; ph++;
+    }
     /* PT_LOAD data */
     if (data_start) {
         phdrs[ph].p_type=PT_LOAD; phdrs[ph].p_flags=PF_R|PF_W;
         phdrs[ph].p_offset=data_off; phdrs[ph].p_vaddr=phdrs[ph].p_paddr=data_start;
-        phdrs[ph].p_filesz=phdrs[ph].p_memsz=data_end-data_start; phdrs[ph].p_align=0x1000; ph++;
+        phdrs[ph].p_filesz = data_filesz_end - data_start; /* stop before bss: those bytes aren't in the file */
+        phdrs[ph].p_memsz  = data_end - data_start;        /* but memsz covers bss too, kernel zero-fills it   */
+        phdrs[ph].p_align=0x1000; ph++;
     }
     /* PT_GNU_STACK */
     phdrs[ph].p_type=PT_GNU_STACK; phdrs[ph].p_flags=PF_R|PF_W;
@@ -1139,26 +1423,32 @@ static int write_elf64(XlnkState *st) {
     free(bufs); free(offs); free(lens);
 
     if (wrc != 0) {
-        /* pwritev fallback */
-        struct iovec *iov = (struct iovec *)malloc(sizeof(struct iovec) * (size_t)ns);
-        if (!iov) { close(fd); return XLNK_ERR_NOMEM; }
-        /* Re-build iov (already scattered by offset — sort by offset first) */
-        for (int i = 0; i < ns; i++) {
-            iov[i].iov_base = (void *)bufs[i]; /* bufs freed — but we need to rebuild */
-            iov[i].iov_len  = lens[i];
-        }
-        /* Actually bufs/lens were freed. Use sequential pwrite. */
-        free(iov);
-        /* Minimal pwrite fallback: write contiguous */
-        lseek(fd, 0, SEEK_SET);
-        write(fd, &eh, sizeof(eh));
-        pwrite(fd, phdrs, (size_t)ph*sizeof(Elf64_Phdr), (off_t)phdr_off);
+        /* Fallback: pwrite() each piece from its source, checking results
+         * (the old code read freed bufs/lens and ignored write errors). */
+        int ok = 1;
+        #define XLNK_PWRITE_ALL(ptr, len, off) do {                              \
+            const uint8_t *_p = (const uint8_t *)(ptr); size_t _n = (size_t)(len); \
+            off_t _o = (off_t)(off);                                              \
+            while (_n > 0) {                                                      \
+                ssize_t _w = pwrite(fd, _p, _n, _o);                              \
+                if (_w <= 0) { ok = 0; break; }                                   \
+                _p += _w; _n -= (size_t)_w; _o += _w;                             \
+            }                                                                     \
+        } while (0)
+        XLNK_PWRITE_ALL(&eh, sizeof(eh), 0);
+        XLNK_PWRITE_ALL(phdrs, (size_t)ph * sizeof(Elf64_Phdr), phdr_off);
         if (!cfg->is_static && interp_len > 0)
-            pwrite(fd, interp, interp_len, (off_t)(phdr_off+phdr_size));
-        for (int i = 0; i < st->n_chunks; i++) {
+            XLNK_PWRITE_ALL(interp, interp_len, phdr_off + phdr_size);
+        for (int i = 0; i < st->n_chunks && ok; i++) {
             Chunk *c = &st->chunks[i];
             if (!c->is_bss && c->data && c->size > 0)
-                pwrite(fd, c->data, c->size, (off_t)c->file_off);
+                XLNK_PWRITE_ALL(c->data, c->size, c->file_off);
+        }
+        #undef XLNK_PWRITE_ALL
+        if (!ok) {
+            xlnk_diag(st, XLNK_DIAG_ERROR, "write failed for '%s': %s", out, strerror(errno));
+            close(fd);
+            return XLNK_ERR_OUTPUT;
         }
     }
 
@@ -1300,7 +1590,8 @@ static int write_macho64(XlnkState *st) {
 const char *xlnk_detect_format(const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return "unknown";
-    uint8_t buf[8]; ssize_t n = read(fd, buf, 8); close(fd);
+    /* 20 bytes: ELF e_machine lives at offsets 18..19 */
+    uint8_t buf[20]; ssize_t n = read(fd, buf, sizeof(buf)); close(fd);
     if (n < 4) return "unknown";
     if (buf[0]==0x7F && buf[1]=='E' && buf[2]=='L' && buf[3]=='F') {
         if (n >= 20) {
@@ -1371,18 +1662,24 @@ int xlnk_link(const XlnkConfig *cfg) {
     /* Init Robin Hood symbol table inside mem_arena */
     sym_table_init(&st.syms, &st.mem_arena);
 
-    /* Process object files */
+    /* Process object files. Mappings are kept open (see open_maps above)
+     * instead of being unmapped here, because read-only chunks point
+     * directly into this memory and are still read all the way through
+     * the final write_elf64()/write_macho64() call below. */
     for (int i = 0; i < cfg->n_objects; i++) {
         MappedFile mf = {0};
         int rc = mmap_file(&st, cfg->objects[i], &mf);
         if (rc != XLNK_OK) { st.rc = rc; goto cleanup; }
         if (is_elf64(mf.data, mf.size))
             rc = process_elf64(&st, mf.data, mf.size, cfg->objects[i]);
-        munmap_file(&mf);
+        if (st.n_open_maps < (int)(sizeof(st.open_maps)/sizeof(st.open_maps[0])))
+            st.open_maps[st.n_open_maps++] = mf;
+        else
+            munmap_file(&mf); /* shouldn't happen: bounded by XLNK_MAX_OBJECTS */
         if (rc != XLNK_OK) { st.rc = rc; goto cleanup; }
     }
 
-    /* Process static archives */
+    /* Process static archives — same lifetime reasoning as above. */
     for (int i = 0; i < cfg->n_libraries; i++) {
         MappedFile mf = {0};
         int rc = mmap_file(&st, cfg->libraries[i], &mf);
@@ -1395,7 +1692,10 @@ int xlnk_link(const XlnkConfig *cfg) {
             rc = process_ar(&st, mf.data, mf.size, cfg->libraries[i]);
         else if (is_elf64(mf.data, mf.size))
             rc = process_elf64(&st, mf.data, mf.size, cfg->libraries[i]);
-        munmap_file(&mf);
+        if (st.n_open_maps < (int)(sizeof(st.open_maps)/sizeof(st.open_maps[0])))
+            st.open_maps[st.n_open_maps++] = mf;
+        else
+            munmap_file(&mf);
         if (rc != XLNK_OK) { st.rc = rc; goto cleanup; }
     }
 
@@ -1414,6 +1714,7 @@ int xlnk_link(const XlnkConfig *cfg) {
       if (rc != XLNK_OK) { st.rc = rc; goto cleanup; } }
 
 cleanup:
+    for (int i = 0; i < st.n_open_maps; i++) munmap_file(&st.open_maps[i]);
     arena_free(&st.str_arena);
     arena_free(&st.mem_arena);
     free(st.chunks);

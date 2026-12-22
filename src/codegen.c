@@ -1055,7 +1055,11 @@ static void emit_expr(CG *cg, ASTNode *node) {
         /* Also handle chained expressions: if children[0] is not a simple
          * identifier, always eval it and use obj_call. */
         int is_obj_call = (obj_var_off != 0) ||
-                          (node->children[0]->type != NODE_IDENTIFIER);
+                          (node->children[0]->type != NODE_IDENTIFIER) ||
+                          /* a top-level variable lives in __xly_globals, not in an
+                           * rbp slot — without this check `rex.bark()` on a global
+                           * `rex` was mistaken for a call into a MODULE named "rex" */
+                          gvar_find(cg, mod_name) >= 0;
 
         if (is_obj_call) {
             /* Build args array on stack */
@@ -1337,6 +1341,46 @@ static void emit_expr(CG *cg, ASTNode *node) {
         emit_expr(cg, node->children[0]);   /* execute fn call, result in %rax */
         emit(cg, "    call    " XLY_SYM("xly_null"));  /* spawn → null */
         break;
+
+    /* ── new ClassName(args) ─────────────────────────────────────────────
+     * xly_new(class_name, args_array, argc) → instance (runs init).         */
+    case NODE_NEW: {
+        int argc = (int)node->child_count;
+        int arr_bytes = argc > 0 ? (((argc * 8) + 15) & ~15) : 0;
+        if (arr_bytes > 0) emit(cg, "    subq    $%d, %%rsp", arr_bytes);
+        for (int i = 0; i < argc; i++) {
+            emit_expr(cg, node->children[i]);
+            emit(cg, "    movq    %%rax, %d(%%rsp)", i * 8);
+        }
+        const char *cl = intern_string(cg, node->str_value);
+        emit(cg, "    leaq    %s(%%rip), %%rdi", cl);
+        if (argc > 0) emit(cg, "    movq    %%rsp, %%rsi");
+        else          emit(cg, "    xorq    %%rsi, %%rsi");
+        emit(cg, "    movl    $%d, %%edx", argc);
+        emit(cg, "    call    " XLY_SYM("xly_new"));
+        if (arr_bytes > 0) emit(cg, "    addq    $%d, %%rsp", arr_bytes);
+        break;
+    }
+
+    /* ── super(args): the class desugar pass stored the enclosing class
+     * name in str_value; runs the parent's init on the current `this`.    */
+    case NODE_SUPER_CALL: {
+        int argc = (int)node->child_count;
+        int arr_bytes = argc > 0 ? (((argc * 8) + 15) & ~15) : 0;
+        if (arr_bytes > 0) emit(cg, "    subq    $%d, %%rsp", arr_bytes);
+        for (int i = 0; i < argc; i++) {
+            emit_expr(cg, node->children[i]);
+            emit(cg, "    movq    %%rax, %d(%%rsp)", i * 8);
+        }
+        const char *cl = intern_string(cg, node->str_value ? node->str_value : "");
+        emit(cg, "    leaq    %s(%%rip), %%rdi", cl);
+        if (argc > 0) emit(cg, "    movq    %%rsp, %%rsi");
+        else          emit(cg, "    xorq    %%rsi, %%rsi");
+        emit(cg, "    movl    $%d, %%edx", argc);
+        emit(cg, "    call    " XLY_SYM("xly_super_call"));
+        if (arr_bytes > 0) emit(cg, "    addq    $%d, %%rsp", arr_bytes);
+        break;
+    }
 
     /* ── fallback ──────────────────────────────────────────────────── */
     default:
@@ -1665,6 +1709,41 @@ static void emit_stmt(CG *cg, ASTNode *node) {
         break;
 
     /* ── fn decl — stash for emission after main ─────────────────── */
+    /* ── class declaration (already desugared by desugar_classes(): its
+     * methods are hoisted top-level functions; children are
+     *   [0] parent ident|null, then (method-name, mangled-fn-name) pairs).
+     * Emits the runtime registration: class + one entry per method.        */
+    case NODE_CLASS_DECL: {
+        if (!node->bool_value) {
+            fprintf(stderr, "[xenlyc] error: line %d: class '%s' must be declared at the "
+                            "top level of the program (nested classes are not supported "
+                            "by the native compiler yet)\n", node->line,
+                            node->str_value ? node->str_value : "?");
+            exit(1);
+        }
+        const char *cn = intern_string(cg, node->str_value);
+        emit(cg, "    leaq    %s(%%rip), %%rdi", cn);
+        if (node->children[0] && node->children[0]->type == NODE_IDENTIFIER) {
+            const char *pn = intern_string(cg, node->children[0]->str_value);
+            emit(cg, "    leaq    %s(%%rip), %%rsi", pn);
+        } else {
+            emit(cg, "    xorq    %%rsi, %%rsi");
+        }
+        emit(cg, "    call    " XLY_SYM("xly_class_define"));
+        for (size_t i = 1; i + 1 < node->child_count; i += 2) {
+            const char *mn  = node->children[i]->str_value;
+            const char *lbl = fn_resolve_label(cg, node->children[i + 1]->str_value);
+            emit(cg, "    leaq    .Lxly_fn_%s(%%rip), %%rdi", lbl);
+            emit(cg, "    call    " XLY_SYM("xly_make_fn"));
+            emit(cg, "    movq    %%rax, %%rdx");
+            emit(cg, "    leaq    %s(%%rip), %%rdi", cn);
+            const char *ms = intern_string(cg, mn);
+            emit(cg, "    leaq    %s(%%rip), %%rsi", ms);
+            emit(cg, "    call    " XLY_SYM("xly_class_add_method"));
+        }
+        break;
+    }
+
     case NODE_FN_DECL: {
         /* Allocate a globally-unique asm label for this function body.
          * If a function with this name was already emitted (e.g. same name
@@ -2048,6 +2127,73 @@ static void emit_function(CG *cg, ASTNode *fn, const char *asm_label,
     fn_renames_pop_to(cg, sv_rename);  /* pop renames pushed by nested fn decls */
 }
 
+__attribute__((unused)) static int ast_uses_classes(ASTNode *n) {
+    if (!n) return 0;
+    if (n->type == NODE_CLASS_DECL || n->type == NODE_NEW || n->type == NODE_SUPER_CALL) return 1;
+    for (size_t i = 0; i < n->child_count; i++)
+        if (ast_uses_classes(n->children[i])) return 1;
+    return 0;
+}
+
+/* ── class desugaring ──────────────────────────────────────────────────────
+ * Hoists each top-level class's methods into top-level functions named
+ * __cls_<Class>_<method> placed just before the class node, and rewrites the
+ * class node to [parent, name0, mangled0, name1, mangled1, ...] (bool_value=1
+ * marks it as desugared). Also stamps the class name on every super(...) in
+ * its methods so the call site knows which class's parent to use. */
+static void stamp_super(ASTNode *n, const char *cls) {
+    if (!n) return;
+    if (n->type == NODE_SUPER_CALL && !n->str_value) n->str_value = strdup(cls);
+    for (size_t i = 0; i < n->child_count; i++) stamp_super(n->children[i], cls);
+}
+static void desugar_classes(ASTNode *program) {
+    for (size_t i = 0; i < program->child_count; i++) {
+        ASTNode *cls = program->children[i];
+        if (!cls || cls->type != NODE_CLASS_DECL || cls->bool_value) continue;
+        size_t nm = 0;
+        for (size_t k = 1; k < cls->child_count; k++)
+            if (cls->children[k] && cls->children[k]->type == NODE_FN_DECL) nm++;
+        ASTNode **hoisted = (ASTNode **)calloc(nm ? nm : 1, sizeof(ASTNode *));
+        ASTNode **pairs   = (ASTNode **)calloc(nm * 2 + 1, sizeof(ASTNode *));
+        size_t hi = 0;
+        for (size_t k = 1; k < cls->child_count; k++) {
+            ASTNode *m = cls->children[k];
+            if (!m || m->type != NODE_FN_DECL) continue;
+            char mangled[512];
+            snprintf(mangled, sizeof(mangled), "__cls_%s_%s", cls->str_value, m->str_value);
+            ASTNode *nameN = ast_node_create(NODE_IDENTIFIER, m->line);
+            nameN->str_value = strdup(m->str_value);
+            ASTNode *mangN = ast_node_create(NODE_IDENTIFIER, m->line);
+            mangN->str_value = strdup(mangled);
+            free(m->str_value);
+            m->str_value = strdup(mangled);
+            stamp_super(m, cls->str_value);
+            pairs[hi * 2] = nameN; pairs[hi * 2 + 1] = mangN;
+            hoisted[hi++] = m;
+        }
+        /* rebuild class children = [parent, pairs...] (methods moved out) */
+        ASTNode *parent = cls->children[0];
+        cls->child_count = 0;
+        ast_node_add_child(cls, parent);
+        for (size_t k = 0; k < hi * 2; k++) ast_node_add_child(cls, pairs[k]);
+        cls->bool_value = 1;
+        /* splice the hoisted functions in before the class node */
+        if (hi) {
+            size_t need = program->child_count + hi;
+            if (program->child_capacity < need) {
+                program->children = (ASTNode **)realloc(program->children, sizeof(ASTNode *) * need);
+                program->child_capacity = need;
+            }
+            memmove(&program->children[i + hi], &program->children[i],
+                    (program->child_count - i) * sizeof(ASTNode *));
+            for (size_t k = 0; k < hi; k++) program->children[i + k] = hoisted[k];
+            program->child_count += hi;
+            i += hi;   /* i now indexes the class node again; loop ++ moves past it */
+        }
+        free(hoisted); free(pairs);
+    }
+}
+
 /* ── x86-64 public entry (called by the dispatch codegen() below) ───────── */
 /* g_opt_level / g_verbose_asm are declared above, outside all arch #ifdefs */
 static int codegen_x86_64(ASTNode *program, const char *outpath) {
@@ -2060,6 +2206,10 @@ static int codegen_x86_64(ASTNode *program, const char *outpath) {
 
     if (cg.verbose)
         emit(&cg, "    # xenlyc v0.1.0  opt=%d  arch=x86-64  abi=sysv", cg.opt_level);
+
+    /* classes first: hoist methods to top-level functions so the passes below
+     * (fn-name collection, emission) see them like any other function */
+    desugar_classes(program);
 
     /* pre-pass: collect all declared function names for call-site dispatch */
     collect_fn_names(&cg, program);
@@ -3701,6 +3851,14 @@ int codegen(ASTNode *program, const char *outpath) {
 
     cg.a64_spill_depth = 0;
     cg.a64_sp_adj      = 0;
+
+    if (ast_uses_classes(program)) {
+        fprintf(stderr, "[xenlyc] error: classes (class / new / super) are not supported by the "
+                        "ARM64 native backend yet — use the interpreter (`xenly file.xe`) or an "
+                        "x86-64 target.\n");
+        fclose(cg.out);
+        return 1;
+    }
 
     /* pre-pass: collect all declared function names for call-site dispatch */
     collect_fn_names(&cg, program);
