@@ -112,42 +112,6 @@ $(info )
 
 # â”€â”€â”€ Source Files â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-# --- Stale Object Guard -----------------------------------------------
-# FIX: If the source tree is copied/zipped/rsynced between machines (or a
-#      previous build used a different OS/arch/compiler), leftover .o files
-#      can be newer than their .c files, so make treats them as "up to
-#      date" and skips recompiling them. Linking those stale objects
-#      against freshly compiled ones fails with a cryptic linker error like
-#      "unknown file type in 'src/lexer.o'" instead of a clear message.
-#      This stamp records the config used for the last build; if it
-#      doesn't match the current one (different CC/OS/arch), stale .o/.d
-#      files are purged before anything is compiled.
-BUILD_STAMP  := .build_config
-BUILD_CONFIG := $(CC)|$(UNAME_S)|$(UNAME_M)|$(ARCH_FLAG)
-
-# NOTE: this must not become the makefile's default goal (make uses the
-# first target defined in the file). Force the real default explicitly.
-.DEFAULT_GOAL := all
-
-.PHONY: check-stale-objects
-check-stale-objects:
-	@if [ -f $(BUILD_STAMP) ]; then \
-	    if [ "$$(cat $(BUILD_STAMP))" != "$(BUILD_CONFIG)" ]; then \
-	        echo "Build config changed since last build ($$(cat $(BUILD_STAMP)) -> $(BUILD_CONFIG))"; \
-	        echo "Removing stale object files to avoid linker errors..."; \
-	        rm -f src/*.o src/*.d; \
-	    fi; \
-	elif ls src/*.o >/dev/null 2>&1; then \
-	    echo "Object files exist with no build-config stamp from this makefile"; \
-	    echo "(likely committed to git or copied from another checkout/machine)."; \
-	    echo "A fresh git checkout gives .o files the same timestamp as their .c"; \
-	    echo "source, so make would treat them as already up to date and skip"; \
-	    echo "recompiling them, which can link stale or incompatible objects."; \
-	    echo "Removing them to force a clean rebuild..."; \
-	    rm -f src/*.o src/*.d; \
-	fi
-	@echo "$(BUILD_CONFIG)" > $(BUILD_STAMP)
-
 TARGET = xenly
 INTERP_SRCS = src/main.c src/lexer.c src/ast.c src/parser.c \
 	      src/interpreter.c src/modules.c src/typecheck.c \
@@ -160,7 +124,7 @@ XENLYC = xenlyc
 # spawning gcc/clang). Must be in XENLYC_SRCS so xenlyc links correctly.
 XENLYC_SRCS = src/xenlyc_main.c src/lexer.c src/ast.c src/parser.c \
 	      src/codegen.c src/unicode.c src/sema.c \
-	      src/xenly_linker.c
+	      src/xenly_linker.c src/xenlycc_link.c src/xenlycc_asm.c
 XENLYC_OBJS = $(XENLYC_SRCS:.c=.o)
 
 RT_LIB = libxly_rt.a
@@ -173,33 +137,52 @@ RT_OBJS = src/xly_rt.o src/modules_rt.o src/unicode.o \
 	  src/multiproc_rt.o src/multiproc_builtins_rt.o \
 	  src/xly_http.o src/xenly_linker.o
 
-# libxly_rtc.a â€” compiler runtime with real sys module support.
+# libxly_rtc.a â€” minimal compiler-only runtime (no interpreter symbols).
 # xenlyc links compiled .xe programs against this instead of libxly_rt.a.
 # It must live next to the xenlyc binary so xenlyc can find it at link time.
-#
-# FIX: previously used xly_rt_compiler_stub.o's modules_get(), which always
-#      returned "not found" ("compiled programs do not support dynamic
-#      module import"). In reality only sys.* CONSTANTS were ever ported to
-#      the compiler's codegen fast path (src/codegen.c) â€” every sys.*
-#      FUNCTION (sys.getpid, sys.open, sys.read, sys.mmap, sockets, clocks,
-#      etc.) fell through to that stub, silently returning null and printing
-#      "[xenly] unknown module" at runtime for any compiled program that
-#      used them. xly_rt_compiler_stub.c now includes src/sys_module.inc,
-#      the same sys implementation src/modules.c uses for the interpreter
-#      (see that file's header comment for why sharing it is ABI-safe),
-#      giving xenlyc-compiled binaries a real sys module with no per-
-#      function porting required. Linking the OTHER modules (reflect, http)
-#      the same way isn't possible: they need interpreter-only glue
-#      (Environment, HTTP server plumbing) that compiled binaries don't have.
 RTC_LIB  = libxly_rtc.a
 RTC_OBJS = src/xly_rt.o src/unicode.o src/xly_rt_compiler_stub.o
+
+# libxly_shim.a — minimal freestanding libc replacement for the self-hosted
+# "xenlyc cc --static" path (see src/xly_shim.c). xlnk (the built-in linker)
+# cannot yet link against real static glibc — it needs IFUNC/.rela.iplt
+# support this shim sidesteps by never using IFUNCs, TLS, or init/fini
+# arrays in the first place. Built with its own flags: freestanding, no
+# stack protector, no fortify-source — this file IS the implementation of
+# __stack_chk_fail/__memcpy_chk/etc, so it must not call itself.
+SHIM_LIB  = libxly_shim.a
+SHIM_OBJS = src/xly_shim.o
+# -mstackrealign: xenlyc's own x86-64 codegen (used by `xenlyc cc`) keeps
+# call sites 16-byte aligned in the common case, but hasn't been audited for
+# every call path (deep/tail recursion in particular), and a 16-mod-8
+# misaligned incoming %rsp is otherwise silent right up until a variadic
+# function like our own snprintf() spills %xmm0-7 with `movaps`, which
+# GCC's own prologue needs 16-byte alignment for and faults on (observed:
+# SIGSEGV inside snprintf()'s varargs register-save prologue, reached via a
+# tail-recursive factorial's print()). -mstackrealign makes GCC emit a
+# self-correcting prologue (realigns via a frame pointer) that tolerates a
+# misaligned caller instead of trusting it blindly.
+SHIM_CFLAGS = -Wall -Wextra -O2 -std=c11 -ffreestanding -fno-stack-protector \
+	      -fno-builtin -U_FORTIFY_SOURCE -mstackrealign -Isrc
+
+# libxly_rtc_sh.a — same sources as libxly_rtc.a, but built with
+# -fno-stack-protector/-U_FORTIFY_SOURCE for "xenlyc cc". The self-hosted
+# xlnk link path has no TLS segment at runtime (no crt0/__libc_start_main
+# sets up %fs), so a stack-protector canary read in the ordinary
+# libxly_rtc.a would segfault on the first call into it. Kept as separate
+# object files (not a flag change to RTC_OBJS) so the gcc-based `xenlyc`
+# path keeps its canaries untouched.
+RTC_SH_LIB  = libxly_rtc_sh.a
+RTC_SH_OBJS = src/xly_rt_sh.o src/unicode_sh.o src/xly_rt_compiler_stub_sh.o
+RTC_SH_CFLAGS = -Wall -Wextra -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -Isrc \
+		-fno-stack-protector -U_FORTIFY_SOURCE -mstackrealign
 
 # â”€â”€â”€ Build Targets â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 .PHONY: all clean distclean install uninstall test test-sys test-http \
 	linker-version run compile format help
 
-all: check-stale-objects $(TARGET) $(XENLYC) $(RT_LIB) $(RTC_LIB)
+all: $(TARGET) $(XENLYC) $(RT_LIB) $(RTC_LIB) $(SHIM_LIB) $(RTC_SH_LIB)
 	@echo ""
 	@echo "âœ“ Build complete!"
 	@echo "  Interpreter:     $(TARGET)"
@@ -235,27 +218,53 @@ $(RTC_LIB): $(RTC_OBJS)
 	$(AR) rcs $@ $^
 	@echo "  Compiler runtime: $(RTC_LIB)"
 
-src/xly_rt_compiler_stub.o: src/xly_rt_compiler_stub.c | check-stale-objects
+src/xly_shim.o: src/xly_shim.c
+	@echo "Compiling $< (freestanding shim for xenlyc cc --static)..."
+	$(CC) $(SHIM_CFLAGS) -c -o $@ $<
+
+$(SHIM_LIB): $(SHIM_OBJS)
+	@echo "Creating self-hosted-cc runtime shim library..."
+	$(AR) rcs $@ $^
+	@echo "  Shim runtime: $(SHIM_LIB)"
+
+src/xly_rt_sh.o: src/xly_rt.c
+	@echo "Compiling $< (no stack-protector, for xenlyc cc)..."
+	$(CC) $(RTC_SH_CFLAGS) -c -o $@ $<
+
+src/unicode_sh.o: src/unicode.c
+	@echo "Compiling $< (no stack-protector, for xenlyc cc)..."
+	$(CC) $(RTC_SH_CFLAGS) -c -o $@ $<
+
+src/xly_rt_compiler_stub_sh.o: src/xly_rt_compiler_stub.c
+	@echo "Compiling $< (no stack-protector, for xenlyc cc)..."
+	$(CC) $(RTC_SH_CFLAGS) -c -o $@ $<
+
+$(RTC_SH_LIB): $(RTC_SH_OBJS)
+	@echo "Creating self-hosted-cc compiler runtime library..."
+	$(AR) rcs $@ $^
+	@echo "  Compiler runtime (xenlyc cc): $(RTC_SH_LIB)"
+
+src/xly_rt_compiler_stub.o: src/xly_rt_compiler_stub.c
 	@echo "Compiling $<..."
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # Runtime-specific object rules (XENLY_NO_MULTIPROC disables threading)
-src/modules_rt.o: src/modules.c | check-stale-objects
+src/modules_rt.o: src/modules.c
 	@echo "Compiling $< (runtime, no multiprocessing)..."
 	$(CC) $(CFLAGS) -DXENLY_NO_MULTIPROC -c -o $@ $<
 
-src/multiproc_rt.o: src/multiproc.c | check-stale-objects
+src/multiproc_rt.o: src/multiproc.c
 	@echo "Compiling $< (runtime stub)..."
 	$(CC) $(CFLAGS) -DXENLY_NO_MULTIPROC -c -o $@ $<
 
 src/multiproc_builtins_rt.o: src/multiproc_builtins.c \
-	      src/xly_http.c | check-stale-objects
+	      src/xly_http.c
 	@echo "Compiling $< (runtime stub)..."
 	$(CC) $(CFLAGS) -DXENLY_NO_MULTIPROC -c -o $@ $<
 
 # Generic rule â€” -MMD -MP in CFLAGS now makes this emit src/*.d files,
 # so header changes trigger the right recompiles automatically.
-src/%.o: src/%.c | check-stale-objects
+src/%.o: src/%.c
 	@echo "Compiling $<..."
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -335,9 +344,8 @@ format:
 clean:
 	@echo "Cleaning build artifacts..."
 	rm -f src/*.o src/*.d
-	rm -f $(TARGET) $(XENLYC) $(RT_LIB) $(RTC_LIB)
+	rm -f $(TARGET) $(XENLYC) $(RT_LIB) $(RTC_LIB) $(SHIM_LIB) $(RTC_SH_LIB)
 	rm -f *.s *.o *.d a.out hello_compiled test_compiled
-	rm -f $(BUILD_STAMP)
 	@echo "âœ“ Clean complete"
 
 distclean: clean
