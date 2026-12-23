@@ -18,6 +18,10 @@
 #   • New commands: test-http, linker-version
 #   • build_runtime() now compiles xly_http.o and xenly_linker.o into libxly_rt.a
 #
+import sys
+if sys.version_info < (3, 8):
+    sys.exit('install-c.py needs Python 3.8 or newer (found %d.%d)' % sys.version_info[:2])
+
 import os
 import platform
 import shutil
@@ -48,6 +52,8 @@ XENLYC_SRCS = [
     "src/xenlyc_main.c", "src/lexer.c", "src/ast.c",
     "src/parser.c", "src/codegen.c", "src/unicode.c", "src/sema.c",
     "src/xenly_linker.c",
+    # self-hosted `xenlyc cc` path: xasm (assembler) + link driver
+    "src/xenlycc_link.c", "src/xenlycc_asm.c",
 ]
 
 # Runtime library sources.
@@ -73,6 +79,27 @@ RTC_SRCS = [
     "src/unicode.c",
     "src/xly_rt_compiler_stub.c",
 ]
+
+# Self-hosted `xenlyc cc` runtime (no libc, raw Linux x86-64 syscalls):
+#   libxly_shim.a    — the freestanding libc replacement (src/xly_shim.c)
+#   libxly_rtc_sh.a  — the compiler runtime rebuilt without a stack protector
+# These exist ONLY for Linux x86-64: xly_shim.c is x86-64 syscall code and
+# cannot even be compiled elsewhere. On macOS and other hosts `xenlyc cc`
+# falls back to the system toolchain and does not need them.
+SHIM_LIB      = "libxly_shim.a"
+RTC_SH_LIB    = "libxly_rtc_sh.a"
+SHIM_CFLAGS   = ["-Wall", "-Wextra", "-O2", "-std=c11", "-ffreestanding",
+                 "-fno-stack-protector", "-fno-builtin", "-U_FORTIFY_SOURCE",
+                 "-mstackrealign", "-Isrc"]
+RTC_SH_CFLAGS = ["-Wall", "-Wextra", "-O3", "-std=c11",
+                 "-D_POSIX_C_SOURCE=200809L", "-Isrc", "-fno-stack-protector",
+                 "-U_FORTIFY_SOURCE", "-mstackrealign"]
+RTC_SH_SRCS   = [
+    ("src/xly_rt.c",                "src/xly_rt_sh.o"),
+    ("src/unicode.c",               "src/unicode_sh.o"),
+    ("src/xly_rt_compiler_stub.c",  "src/xly_rt_compiler_stub_sh.o"),
+]
+SELFHOST_OK = (UNAME_S == "Linux" and UNAME_M in ("x86_64", "amd64"))
 
 # ── Environment variables ─────────────────────────────────────────────────────
 
@@ -190,6 +217,10 @@ def build_interpreter(cc, cflags, ldflags):
     print(f"  Interpreter: {TARGET}")
 
 def build_compiler(cc, cflags, ldflags):
+    missing = [f for f in XENLYC_SRCS if not Path(f).is_file()]
+    if missing:
+        sys.exit("Missing source files for xenlyc: " + ", ".join(missing)
+                 + "\n(incomplete or mixed-version checkout? re-extract the archive)")
     print(f"==> Building compiler driver: {XENLYC}")
     print("    (includes xenly_linker.c — in-process 20× faster linker)")
     objs = compile_objs(XENLYC_SRCS, cc, cflags)
@@ -217,11 +248,30 @@ def build_compiler_runtime(cc, cflags):
     run(["ar", "rcs", RTC_LIB] + rtc_objs)
     print(f"  Compiler runtime: {RTC_LIB}")
 
+def build_selfhost_runtime(cc):
+    """libxly_shim.a + libxly_rtc_sh.a for `xenlyc cc` (Linux x86-64 only)."""
+    if not SELFHOST_OK:
+        print(f"==> Skipping self-hosted runtime ({UNAME_S} {UNAME_M}: "
+              f"`xenlyc cc` uses the system toolchain here)")
+        return
+    print(f"==> Building self-hosted runtime: {SHIM_LIB}, {RTC_SH_LIB}")
+    compile_obj("src/xly_shim.c", "src/xly_shim.o", cc, SHIM_CFLAGS)
+    print("Creating shim library...")
+    run(["ar", "rcs", SHIM_LIB, "src/xly_shim.o"])
+    sh_objs = []
+    for src, obj in RTC_SH_SRCS:
+        compile_obj(src, obj, cc, RTC_SH_CFLAGS)
+        sh_objs.append(obj)
+    print("Creating self-hosted compiler runtime library...")
+    run(["ar", "rcs", RTC_SH_LIB] + sh_objs)
+    print(f"  Shim runtime: {SHIM_LIB}   Compiler runtime (xenlyc cc): {RTC_SH_LIB}")
+
 def build_all(cc, cflags, ldflags):
     build_interpreter(cc, cflags, ldflags)
     build_compiler(cc, cflags, ldflags)
     build_runtime(cc, cflags)
     build_compiler_runtime(cc, cflags)
+    build_selfhost_runtime(cc)
     print()
     print("✓ Build complete!")
     print(f"  Interpreter:     {TARGET}")
@@ -242,6 +292,7 @@ def cmd_run(cc, cflags, ldflags):
 def cmd_compile(cc, cflags, ldflags):
     build_compiler(cc, cflags, ldflags)
     build_compiler_runtime(cc, cflags)
+    build_selfhost_runtime(cc)
     run([f"./{XENLYC}", "examples/hello.xe", "-o", "hello_compiled"])
     run(["./hello_compiled"])
     Path("hello_compiled").unlink(missing_ok=True)
@@ -299,7 +350,8 @@ def cmd_clean():
     for pattern in ["src/*.o", "src/*.d"]:
         for f in Path(".").glob(pattern):
             f.unlink()
-    for name in [TARGET, XENLYC, RT_LIB, RTC_LIB, "a.out", "hello_compiled", "test_compiled"]:
+    for name in [TARGET, XENLYC, RT_LIB, RTC_LIB, SHIM_LIB, RTC_SH_LIB, ".build_platform",
+                 "a.out", "hello_compiled", "test_compiled"]:
         Path(name).unlink(missing_ok=True)
     for pattern in ["*.s", "*.o", "*.d"]:
         for f in Path(".").glob(pattern):
@@ -327,6 +379,10 @@ def cmd_install(cc, cflags, ldflags):
     shutil.copy2(RT_LIB, libdir / RT_LIB)
     shutil.copy2(RTC_LIB, bindir / RTC_LIB)
     shutil.copy2(RTC_LIB, xenlylibdir / RTC_LIB)
+    if SELFHOST_OK:
+        for lib in (SHIM_LIB, RTC_SH_LIB):
+            shutil.copy2(lib, bindir / lib)
+            shutil.copy2(lib, xenlylibdir / lib)
     for h in Path("src").glob("*.h"):
         shutil.copy2(h, incdir / h.name)
     for md in Path(".").glob("*.md"):
@@ -346,7 +402,8 @@ def cmd_uninstall():
     docdir = Path(PREFIX) / "share" / "doc" / "xenly"
     for exe in (TARGET, XENLYC):
         (bindir / exe).unlink(missing_ok=True)
-    (bindir / RTC_LIB).unlink(missing_ok=True)
+    for lib in (RTC_LIB, SHIM_LIB, RTC_SH_LIB):
+        (bindir / lib).unlink(missing_ok=True)
     (libdir / RT_LIB).unlink(missing_ok=True)
     shutil.rmtree(xenlylibdir, ignore_errors=True)
     shutil.rmtree(incdir, ignore_errors=True)
