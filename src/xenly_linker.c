@@ -636,6 +636,7 @@ static Chunk *new_chunk(XlnkState *st) {
 /* ═══════════════════════════════════════════════════════════════════════════
  * DYNAMIC STRING TABLE
  * ═══════════════════════════════════════════════════════════════════════════ */
+__attribute__((unused))
 static uint32_t dynstr_add(XlnkState *st, const char *s) {
     size_t len = strlen(s) + 1;
     if (!st->dynstr) {
@@ -665,6 +666,7 @@ static int is_elf64(const uint8_t *d, size_t sz) {
 
 static int process_elf64(XlnkState *st, const uint8_t *data, size_t size,
                           const char *path) {
+    (void)size;
     const Elf64_Ehdr *eh = (const Elf64_Ehdr *)data;
     if (eh->e_type != ET_REL) {
         xlnk_diag(st, XLNK_DIAG_WARN, "%s: not ET_REL, skipping", path);
@@ -1569,11 +1571,19 @@ static int write_macho64(XlnkState *st) {
         /* pwrite fallback */
         uint8_t hb[0x1000]={0};
         memcpy(hb, &mh, sizeof(mh)); memcpy(hb+sizeof(mh), lcbuf, lcsize);
-        pwrite(fd, hb, sizeof(hb), 0);
+        int werr = (pwrite(fd, hb, sizeof(hb), 0) != (ssize_t)sizeof(hb));
         off_t cur = 0x1000;
-        for (int i = 0; i < st->n_chunks; i++) {
+        for (int i = 0; i < st->n_chunks && !werr; i++) {
             Chunk *c = &st->chunks[i];
-            if (!c->is_bss && c->data) { pwrite(fd, c->data, c->size, cur); cur+=(off_t)c->size; }
+            if (!c->is_bss && c->data) {
+                if (pwrite(fd, c->data, c->size, cur) != (ssize_t)c->size) werr = 1;
+                cur += (off_t)c->size;
+            }
+        }
+        if (werr) {
+            xlnk_diag(st, XLNK_DIAG_ERROR, "%s: write failed", out);
+            close(fd); unlink(out);
+            return -1;
         }
     }
 

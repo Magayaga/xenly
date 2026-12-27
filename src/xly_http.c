@@ -94,7 +94,7 @@ static inline XlyVal *xly_typeof(XlyVal *v) {
     if (v->type == VAL_INSTANCE)       return value_string("object");
     return value_string("unknown");
 }
-static inline XlyVal *xly_array_create(XlyVal **items, size_t n) {
+__attribute__((unused)) static inline XlyVal *xly_array_create(XlyVal **items, size_t n) {
     return value_array(items, n);
 }
 static inline size_t xly_array_len(XlyVal *v) {

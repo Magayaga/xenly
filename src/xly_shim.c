@@ -436,7 +436,7 @@ static int dtoa_g(char *out, double v) {
         out[outn++] = 'e';
         out[outn++] = (exp < 0) ? '-' : '+';
         int ae = exp < 0 ? -exp : exp;
-        char ebuf[8]; int en = u2a(ebuf, (u64)ae, 10, 0);
+        char ebuf[32]; int en = u2a(ebuf, (u64)ae, 10, 0);
         if (en < 2) out[outn++] = '0';
         for (int i = 0; i < en; i++) out[outn++] = ebuf[i];
     } else if (exp >= 0) {

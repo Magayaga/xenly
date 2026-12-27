@@ -606,19 +606,29 @@ int main(int argc, char **argv) {
     char rt_path[1024];
     {
         /* Candidate directories, in preference order */
-        const char *candidates[6];
+        const char *candidates[8];
+        char dir_prefix_lib[600];   /* <prefix>/lib/xenly, relative to the binary */
+        char exe_real[1024];        /* real path of this executable             */
         char dir_of_bin[512];   /* same dir as xenlyc binary              */
         char dir_usr_local[64]; /* /usr/local/lib/xenly                   */
         char dir_usr[64];       /* /usr/lib/xenly                         */
         char dir_cwd[512];      /* current working directory              */
         char dir_exe_parent[512]; /* parent of xenlyc binary dir          */
 
-        /* derive dir of xenlyc binary */
-        const char *slash = strrchr(argv[0], '/');
+        /* derive dir of xenlyc binary. argv[0] has no '/' when xenlyc is run
+         * through PATH (just `xenlyc`), which used to make it look in "."
+         * instead of beside itself — so resolve the real executable path first
+         * (Linux: /proc/self/exe), falling back to argv[0]. */
+        const char *self = argv[0];
+        {
+            ssize_t rl = readlink("/proc/self/exe", exe_real, sizeof(exe_real) - 1);
+            if (rl > 0) { exe_real[rl] = '\0'; self = exe_real; }
+        }
+        const char *slash = strrchr(self, '/');
         if (slash) {
-            size_t dlen = (size_t)(slash - argv[0]);
+            size_t dlen = (size_t)(slash - self);
             if (dlen >= sizeof(dir_of_bin)) dlen = sizeof(dir_of_bin) - 1;
-            strncpy(dir_of_bin, argv[0], dlen);
+            strncpy(dir_of_bin, self, dlen);
             dir_of_bin[dlen] = '\0';
             /* also build parent dir (one level up, e.g. bin/ → ../) */
             const char *slash2 = NULL;
@@ -639,12 +649,15 @@ int main(int argc, char **argv) {
         strcpy(dir_usr_local, "/usr/local/lib/xenly");
         strcpy(dir_usr,       "/usr/lib/xenly");
 
+        snprintf(dir_prefix_lib, sizeof(dir_prefix_lib), "%s/lib/xenly", dir_exe_parent);
+
         candidates[0] = dir_of_bin;
-        candidates[1] = dir_cwd;
-        candidates[2] = dir_exe_parent;
-        candidates[3] = dir_usr_local;
-        candidates[4] = dir_usr;
-        candidates[5] = NULL;
+        candidates[1] = dir_prefix_lib;   /* <prefix>/bin/xenlyc -> <prefix>/lib/xenly */
+        candidates[2] = dir_cwd;
+        candidates[3] = dir_exe_parent;
+        candidates[4] = dir_usr_local;
+        candidates[5] = dir_usr;
+        candidates[6] = NULL;
 
         /* "xenlyc cc" links against libxly_rtc_sh.a, not libxly_rtc.a:
          * that build is compiled with -fno-stack-protector (see makefile),
@@ -667,13 +680,13 @@ int main(int argc, char **argv) {
         if (rt_path[0] == '\0') {
             fprintf(stderr,
                 "%s[xenlyc]%s error: cannot find %s\n"
-                "%s[xenlyc]%s  searched: %s, %s, %s, %s, %s\n"
+                "%s[xenlyc]%s  searched: %s, %s, %s, %s, %s, %s\n"
                 "%s[xenlyc]%s  fix: copy %s next to the xenlyc binary,\n"
                 "%s[xenlyc]%s       or run: make %s NO_NATIVE=1\n",
                 COL("1;31"), RESET, rt_libname,
                 COL("1;33"), RESET,
                 candidates[0], candidates[1], candidates[2],
-                candidates[3], candidates[4],
+                candidates[3], candidates[4], candidates[5],
                 COL("1;33"), RESET, rt_libname,
                 COL("1;33"), RESET, rt_libname);
             free(asm_path);

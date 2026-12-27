@@ -264,6 +264,15 @@ static void push_cnt(CG *cg, const char *l) {
 }
 static void pop_cnt(CG *cg) { free(cg->cnt_labels[--cg->cnt_top]); }
 
+/* true if the program uses classes (shared by all backends) */
+__attribute__((unused)) static int ast_uses_classes(ASTNode *n) {
+    if (!n) return 0;
+    if (n->type == NODE_CLASS_DECL || n->type == NODE_NEW || n->type == NODE_SUPER_CALL) return 1;
+    for (size_t i = 0; i < n->child_count; i++)
+        if (ast_uses_classes(n->children[i])) return 1;
+    return 0;
+}
+
 /* ── forward declarations (x86-64 only) ────────────────────────────────── */
 #ifdef XLY_ARCH_X86_64
 static void emit_expr(CG *cg, ASTNode *node);
@@ -2125,14 +2134,6 @@ static void emit_function(CG *cg, ASTNode *fn, const char *asm_label,
     cg->frame_offset = sv_fo;
     cg->scope_depth  = sv_sd;
     fn_renames_pop_to(cg, sv_rename);  /* pop renames pushed by nested fn decls */
-}
-
-__attribute__((unused)) static int ast_uses_classes(ASTNode *n) {
-    if (!n) return 0;
-    if (n->type == NODE_CLASS_DECL || n->type == NODE_NEW || n->type == NODE_SUPER_CALL) return 1;
-    for (size_t i = 0; i < n->child_count; i++)
-        if (ast_uses_classes(n->children[i])) return 1;
-    return 0;
 }
 
 /* ── class desugaring ──────────────────────────────────────────────────────
