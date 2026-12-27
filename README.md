@@ -1,4 +1,4 @@
-| :warning: Inactive Development of the `Xenly` programming language since December 30, 2026. I'm going back to being active again.
+| :warning: Inactive Development of the `Xenly` programming language since January 1, 2027. I'm going back to being active again.
 | ---
 
 <p align="center">
