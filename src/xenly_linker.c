@@ -231,21 +231,40 @@ typedef struct {
 #define R_AARCH64_LDST32_ABS_LO12_NC 285
 #define R_AARCH64_LDST64_ABS_LO12_NC 286
 
+/* macOS hides MAP_ANON/MAP_ANONYMOUS under strict _POSIX_C_SOURCE */
+#ifndef MAP_ANONYMOUS
+#  ifdef MAP_ANON
+#    define MAP_ANONYMOUS MAP_ANON
+#  elif defined(__APPLE__)
+#    define MAP_ANONYMOUS 0x1000
+#  endif
+#endif
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * MACH-O TYPE DEFINITIONS
  * ═══════════════════════════════════════════════════════════════════════════ */
 #define MH_MAGIC_64   0xFEEDFACF
 #define MH_EXECUTE    0x2
+#ifndef CPU_TYPE_X86_64
 #define CPU_TYPE_X86_64  ((int)0x01000007)
+#endif
+#ifndef CPU_TYPE_ARM64
 #define CPU_TYPE_ARM64   ((int)0x0100000C)
+#endif
 #define CPU_SUBTYPE_ALL  0
 #define LC_SEGMENT_64    0x19
 #define LC_LOAD_DYLINKER 0xE
 #define LC_MAIN          0x80000028
 #define LC_LOAD_DYLIB    0xC
+#ifndef VM_PROT_READ
 #define VM_PROT_READ     0x01
+#endif
+#ifndef VM_PROT_WRITE
 #define VM_PROT_WRITE    0x02
+#endif
+#ifndef VM_PROT_EXECUTE
 #define VM_PROT_EXECUTE  0x04
+#endif
 
 typedef struct { uint32_t magic; int32_t cputype, cpusubtype; uint32_t filetype, ncmds, sizeofcmds, flags, reserved; } MachHeader64;
 typedef struct { uint32_t cmd, cmdsize; } LoadCommand;
