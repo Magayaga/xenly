@@ -40,6 +40,11 @@
  *     good enough for a scripting-language runtime, not a bit-exact libm.
  */
 
+/* This shim is built from Linux x86-64 syscalls. On any other host (macOS,
+ * arm64, ...) `xenlyc cc` uses the system toolchain and never links it, so
+ * compile to an empty translation unit instead of failing the build. */
+#if defined(__linux__) && defined(__x86_64__)
+
 typedef unsigned long      size_t_;
 typedef long                ssize_t_;
 typedef unsigned long long  u64;
@@ -835,3 +840,7 @@ double asin(double x) {
     return atan(x / sqrt(1.0 - x * x));
 }
 double acos(double x) { return XLY_HALFPI - asin(x); }
+
+#else
+typedef int xly_shim_unsupported_host;
+#endif /* __linux__ && __x86_64__ */
