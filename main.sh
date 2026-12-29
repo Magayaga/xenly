@@ -110,6 +110,9 @@ fi
 TARGET="${TARGET:-xenly}"
 XENLYC="${XENLYC:-xenlyc}"
 RT_LIB="libxly_rt.a"
+RTC_LIB="libxly_rtc.a"      # minimal compiler-only runtime that xenlyc links programs against
+SHIM_LIB="libxly_shim.a"    # self-hosted `xenlyc cc` runtime (Linux x86-64 only)
+RTC_SH_LIB="libxly_rtc_sh.a"
 PREFIX="${PREFIX:-/usr/local}"
 BINDIR="$PREFIX/bin"
 LIBDIR="$PREFIX/lib"
@@ -138,6 +141,8 @@ XENLYC_SRCS=(
   src/xenlyc_main.c src/lexer.c src/ast.c src/parser.c
   src/codegen.c src/unicode.c src/sema.c
   src/xenly_linker.c
+  # self-hosted `xenlyc cc` path: xasm (assembler) + link driver
+  src/xenlycc_link.c src/xenlycc_asm.c
 )
 
 # Runtime library objects:
@@ -157,6 +162,14 @@ RT_OBJS=(
   src/xly_http.o
   src/xenly_linker.o
 )
+
+# Self-hosted `xenlyc cc` runtime: raw Linux x86-64 syscalls, no libc. It exists
+# ONLY on Linux x86-64 (src/xly_shim.c can't even be compiled elsewhere); on
+# macOS and other hosts `xenlyc cc` falls back to the system toolchain.
+SELFHOST_OK=0
+if [[ "$UNAME_S" == "Linux" && ( "$UNAME_M" == "x86_64" || "$UNAME_M" == "amd64" ) ]]; then
+  SELFHOST_OK=1
+fi
 
 # ─── Helper: compile one .c → .o ─────────────────────────────────────────────
 compile_obj() {
@@ -214,12 +227,46 @@ build_runtime() {
   echo "  Runtime: $RT_LIB"
 }
 
+build_compiler_runtime() {
+  echo "==> Building compiler runtime library: $RTC_LIB"
+  compile_obj src/xly_rt.c                 src/xly_rt.o
+  compile_obj src/unicode.c                src/unicode.o
+  compile_obj src/xly_rt_compiler_stub.c   src/xly_rt_compiler_stub.o
+  ar rcs "$RTC_LIB" src/xly_rt.o src/unicode.o src/xly_rt_compiler_stub.o
+  echo "  Compiler runtime: $RTC_LIB"
+}
+
+build_selfhost_runtime() {
+  if [[ "$SELFHOST_OK" != "1" ]]; then
+    echo "==> Skipping self-hosted runtime ($UNAME_S $UNAME_M: \`xenlyc cc\` uses the system toolchain here)"
+    return 0
+  fi
+  echo "==> Building self-hosted runtime: $SHIM_LIB, $RTC_SH_LIB"
+  local shim_flags="-Wall -Wextra -O2 -std=c11 -ffreestanding -fno-stack-protector -fno-builtin -U_FORTIFY_SOURCE -mstackrealign -Isrc"
+  local sh_flags="-Wall -Wextra -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -Isrc -fno-stack-protector -U_FORTIFY_SOURCE -mstackrealign"
+  echo "Compiling src/xly_shim.c..."
+  # shellcheck disable=SC2086
+  $CC $shim_flags -c -o src/xly_shim.o src/xly_shim.c
+  ar rcs "$SHIM_LIB" src/xly_shim.o
+  echo "Compiling self-hosted compiler runtime objects..."
+  # shellcheck disable=SC2086
+  $CC $sh_flags -c -o src/xly_rt_sh.o src/xly_rt.c
+  # shellcheck disable=SC2086
+  $CC $sh_flags -c -o src/unicode_sh.o src/unicode.c
+  # shellcheck disable=SC2086
+  $CC $sh_flags -c -o src/xly_rt_compiler_stub_sh.o src/xly_rt_compiler_stub.c
+  ar rcs "$RTC_SH_LIB" src/xly_rt_sh.o src/unicode_sh.o src/xly_rt_compiler_stub_sh.o
+  echo "  Shim runtime: $SHIM_LIB   Compiler runtime (xenlyc cc): $RTC_SH_LIB"
+}
+
 # ─── Commands ─────────────────────────────────────────────────────────────────
 
 cmd_all() {
   build_interpreter
   build_compiler
   build_runtime
+  build_compiler_runtime
+  build_selfhost_runtime
   echo ""
   echo "✓ Build complete!"
   echo "  Interpreter: $TARGET"
@@ -236,6 +283,8 @@ cmd_run() {
 cmd_compile() {
   build_compiler
   build_runtime
+  build_compiler_runtime
+  build_selfhost_runtime
   ./"$XENLYC" examples/hello.xe -o hello_compiled
   ./hello_compiled
   rm -f hello_compiled
@@ -303,7 +352,7 @@ cmd_format() {
 cmd_clean() {
   echo "Cleaning build artifacts..."
   rm -f src/*.o src/*.d
-  rm -f "$TARGET" "$XENLYC" "$RT_LIB"
+  rm -f "$TARGET" "$XENLYC" "$RT_LIB" "$RTC_LIB" "$SHIM_LIB" "$RTC_SH_LIB" .build_platform
   rm -f ./*.s ./*.o ./*.d a.out hello_compiled test_compiled
   echo "✓ Clean complete"
 }
@@ -320,6 +369,13 @@ cmd_install() {
   install -d "$BINDIR" "$LIBDIR" "$INCDIR/xenly" "$DATADIR/doc/xenly"
   install -m 755 "$TARGET" "$XENLYC" "$BINDIR/"
   install -m 644 "$RT_LIB" "$LIBDIR/"
+  install -d "$LIBDIR/xenly"
+  install -m 644 "$RTC_LIB" "$BINDIR/"
+  install -m 644 "$RTC_LIB" "$LIBDIR/xenly/"
+  if [[ "$SELFHOST_OK" == "1" ]]; then
+    install -m 644 "$SHIM_LIB" "$RTC_SH_LIB" "$BINDIR/"
+    install -m 644 "$SHIM_LIB" "$RTC_SH_LIB" "$LIBDIR/xenly/"
+  fi
   install -m 644 src/*.h "$INCDIR/xenly/"
   install -m 644 ./*.md "$DATADIR/doc/xenly/" 2>/dev/null || true
   echo "✓ Installed to $PREFIX"
@@ -327,7 +383,7 @@ cmd_install() {
 
 cmd_uninstall() {
   rm -f "$BINDIR/$TARGET" "$BINDIR/$XENLYC"
-  rm -f "$LIBDIR/$RT_LIB"
+  rm -f "$LIBDIR/$RT_LIB" "$BINDIR/$RTC_LIB" "$BINDIR/$SHIM_LIB" "$BINDIR/$RTC_SH_LIB"
   rm -rf "$INCDIR/xenly" "$DATADIR/doc/xenly"
   echo "✓ Uninstalled"
 }
